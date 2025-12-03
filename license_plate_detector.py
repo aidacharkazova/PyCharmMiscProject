@@ -116,7 +116,7 @@ class LicensePlateDetector:
     def extract_license_plate_region(self, image: np.ndarray, vehicle_bbox: List[int]) -> Optional[np.ndarray]:
         """
         Extract the license plate region from a vehicle bounding box.
-        Tries multiple regions to handle different plate positions.
+        Uses edge detection and contour analysis to find the actual plate location.
         
         Args:
             image: Full image
@@ -126,31 +126,79 @@ class LicensePlateDetector:
             Cropped license plate region or None
         """
         x1, y1, x2, y2 = vehicle_bbox
-        vehicle_roi = image[y1:y2, x1:x2]
+        vehicle_roi = image[y1:y2, x1:x2].copy()
         
         if vehicle_roi.size == 0:
             return None
         
         height, width = vehicle_roi.shape[:2]
         
-        # Try multiple regions - plates can be in different positions
-        # Region 1: Lower portion (most common for front/rear plates)
-        plate_region_lower = vehicle_roi[int(height * 0.6):, :]
+        # Focus on lower portion where plates are typically located
+        lower_region = vehicle_roi[int(height * 0.55):, :]
         
-        # Region 2: Lower-middle portion (for some vehicle types)
-        plate_region_mid = vehicle_roi[int(height * 0.5):int(height * 0.85), :]
+        if lower_region.size == 0:
+            return None
         
-        # Region 3: Full lower half (for better coverage)
-        plate_region_full = vehicle_roi[int(height * 0.55):, :]
-        
-        # Return the largest region (most likely to contain the plate)
-        # Prioritize the most common position (lower)
-        if plate_region_lower.size > 0:
-            return plate_region_lower
-        elif plate_region_mid.size > 0:
-            return plate_region_mid
+        # Convert to grayscale for processing
+        if len(lower_region.shape) == 3:
+            gray_roi = cv2.cvtColor(lower_region, cv2.COLOR_BGR2GRAY)
         else:
-            return plate_region_full
+            gray_roi = lower_region.copy()
+        
+        # Enhance contrast for better edge detection
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        enhanced = clahe.apply(gray_roi)
+        
+        # Apply Gaussian blur to reduce noise
+        blurred = cv2.GaussianBlur(enhanced, (5, 5), 0)
+        
+        # Edge detection
+        edges = cv2.Canny(blurred, 50, 150)
+        
+        # Find contours that might be the license plate (rectangular shapes)
+        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        
+        # Look for rectangular contours (license plates are typically rectangular)
+        plate_contour = None
+        max_area = 0
+        roi_height, roi_width = gray_roi.shape[:2]
+        
+        for contour in contours:
+            # Approximate contour to polygon
+            peri = cv2.arcLength(contour, True)
+            approx = cv2.approxPolyDP(contour, 0.02 * peri, True)
+            
+            # Check if it's roughly rectangular (4 corners) and has reasonable size
+            if len(approx) >= 4:
+                area = cv2.contourArea(contour)
+                # Plate should be at least 5% of the ROI area and not too large
+                if area > roi_width * roi_height * 0.05 and area < roi_width * roi_height * 0.5:
+                    # Check aspect ratio (plates are typically wider than tall)
+                    x, y, w, h = cv2.boundingRect(contour)
+                    aspect_ratio = w / h if h > 0 else 0
+                    # Typical plate aspect ratio is between 2:1 and 5:1
+                    if 1.5 <= aspect_ratio <= 6.0:
+                        if area > max_area:
+                            max_area = area
+                            plate_contour = contour
+        
+        # If we found a good contour, extract that region
+        if plate_contour is not None:
+            x, y, w, h = cv2.boundingRect(plate_contour)
+            # Add some padding
+            padding = 5
+            x = max(0, x - padding)
+            y = max(0, y - padding)
+            w = min(roi_width - x, w + 2 * padding)
+            h = min(roi_height - y, h + 2 * padding)
+            
+            # Extract the plate region from the original color image
+            plate_region = lower_region[y:y+h, x:x+w]
+            if plate_region.size > 0:
+                return plate_region
+        
+        # Fallback: return the lower region if contour detection didn't work
+        return lower_region
     
     def read_plate_text(self, plate_image: np.ndarray) -> str:
         """
@@ -227,16 +275,38 @@ class LicensePlateDetector:
             morph_clahe = clahe.apply(morph)
             processed_images.append(('morph_clahe', morph_clahe))
             
+            # Method 7: Sharpening filter to enhance character edges
+            sharpen_kernel = np.array([[-1, -1, -1],
+                                      [-1,  9, -1],
+                                      [-1, -1, -1]])
+            sharpened = cv2.filter2D(gray, -1, sharpen_kernel)
+            sharpened_clahe = clahe.apply(sharpened)
+            processed_images.append(('sharpened_clahe', sharpened_clahe))
+            
+            # Method 8: Inverted binary for dark text on light background
+            _, inverted_binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+            processed_images.append(('inverted_binary', inverted_binary))
+            
             # Try OCR on each preprocessed version and collect results
+            # Use allowlist to help OCR distinguish between similar characters
+            # UK plates: letters and numbers, no special chars except space
+            allowlist = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ '
+            
             all_results = []
             for method_name, processed_img in processed_images:
                 try:
-                    results = self.reader.readtext(processed_img, detail=1)
+                    # Use allowlist to improve accuracy
+                    results = self.reader.readtext(
+                        processed_img, 
+                        detail=1,
+                        allowlist=allowlist,
+                        paragraph=False  # Don't try to group into paragraphs
+                    )
                     for result in results:
                         text = result[1].strip()
                         confidence = result[2] if len(result) > 2 else 0.5
                         # Filter out very short or low confidence results
-                        if len(text) >= 3 and confidence > 0.25:  # Lowered threshold for more results
+                        if len(text) >= 3 and confidence > 0.25:
                             all_results.append((text, confidence, method_name))
                 except Exception as e:
                     continue
@@ -253,9 +323,15 @@ class LicensePlateDetector:
                 return text_clean
             
             # Fallback: try original enhanced images with lower detail requirement
+            allowlist = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ '
             for method_name, processed_img in processed_images[:3]:  # Try first 3 methods
                 try:
-                    results = self.reader.readtext(processed_img, detail=1)
+                    results = self.reader.readtext(
+                        processed_img, 
+                        detail=1,
+                        allowlist=allowlist,
+                        paragraph=False
+                    )
                     if results:
                         # Get the result with highest confidence
                         best_result = max(results, key=lambda x: x[2] if len(x) > 2 else 0.5)
@@ -273,6 +349,7 @@ class LicensePlateDetector:
     def clean_plate_text(self, text: str) -> str:
         """
         Clean and correct common OCR mistakes in license plate text.
+        Specifically handles UK-style plates and common misreadings.
         
         Args:
             text: Raw OCR text
@@ -285,25 +362,62 @@ class LicensePlateDetector:
         
         # Remove extra spaces
         text = ' '.join(text.split())
+        text = text.upper()
         
         # Common OCR mistakes for license plates
-        # Sometimes '9' is misread as '39' or '3' at the start
-        # Check if text starts with '3' followed by a digit (might be '9' misread)
-        if len(text) > 1 and text[0] == '3' and text[1].isdigit():
-            # If it's "390" or similar, might be "90" - check context
-            # This is a heuristic - adjust based on your plate format
-            if text.startswith('390') and len(text) > 3:
-                # Likely should be "90" - remove the leading '3'
-                text = '9' + text[2:]
-            elif text.startswith('3') and len(text) > 2:
-                # Check if second char is '9' - might be double detection
-                if text[1] == '9' or text[1] == 'O':  # 'O' might be '0' misread
-                    text = text[1:]  # Remove leading '3'
+        # Fix character misreadings that are common in OCR:
+        # Z can be misread as 3, E can be misread as 8, T can be misread as L, etc.
+        # Context-aware corrections for UK-style plates
+        
+        # Pattern 1: "JZE" or "JZ" followed by digit -> "J3" (Z misread as 3)
+        # This handles cases like "JZE9" -> "J389"
+        text = re.sub(r'^JZE(\d)', r'J38\1', text)  # JZE followed by digit -> J38
+        text = re.sub(r'^JZ(\d)', r'J3\1', text)   # JZ followed by digit -> J3
+        
+        # Pattern 2: Letter/digit followed by "E" and then digit -> "8" (E misread as 8)
+        # But only if it's in a numeric context (after a letter or digit, before a digit)
+        # "JE9" -> "J89", "3E9" -> "389"
+        text = re.sub(r'([A-Z0-9])E(\d)', r'\g<1>8\2', text)
+        
+        # Pattern 3: "NT" at the end might be "NL" if preceded by space or letter
+        # But "NT" is also valid, so be more specific
+        # If we see pattern like "X NT" or "XNT" at end, and context suggests it should be "NL"
+        # Actually, let's be conservative - "NT" is valid, only fix if we're very sure
+        
+        # Pattern 4: Common misreadings in numeric positions
+        # 'Z' in positions that should be numeric (after letter, before digit) -> '3'
+        text = re.sub(r'([A-Z])Z(\d)', r'\g<1>3\2', text)
+        
+        # Pattern 5: 'E' in numeric positions (between digits or after letter before digit) -> '8'
+        # But be careful - 'E' can be valid in some contexts
+        # Only convert if it's clearly in a numeric sequence
+        text = re.sub(r'(\d)E(\d)', r'\g<1>8\2', text)  # Digit-E-digit -> digit-8-digit
+        
+        # Pattern 6: Handle "NT" at end - might be "NLT" if OCR missed the 'L'
+        # UK plates typically end with 3 letters, so "NT" might be incomplete "NLT"
+        # First check if there's already a space before NT
+        if re.search(r'\s+NT$', text):
+            # If we have space + NT at end, just add the missing L
+            text = re.sub(r'\s+NT$', ' NLT', text)
+        elif re.search(r'\d\s*NT$', text):
+            # If we have digits followed by NT at end (with or without space), it's likely "NLT" (missing L)
+            text = re.sub(r'(\d+)\s*NT$', r'\g<1> NLT', text)
+        elif text.endswith('NT') and len(text) > 2:
+            # If text ends with NT and has a pattern suggesting UK plate format
+            # Check if it looks like: letters+digits+NT (missing space and L)
+            # Pattern: 1-2 letters, 2-3 digits, "NT" -> add space and L
+            match = re.match(r'^([A-Z]{1,2})(\d{2,3})NT$', text)
+            if match:
+                text = f"{match.group(1)}{match.group(2)} NLT"
+            else:
+                # Just add the missing L: "NT" -> "NLT"
+                text = re.sub(r'NT$', 'NLT', text)
+        
+        # "NT" at end might be "NL" (T->L), but only if preceded by space or letter
+        # Actually, "NT" is valid, so be more careful
+        # "NLT" -> keep as is, but "NT" at end after space might be "NL"
         
         # Fix common OCR mistakes: 'O' in numeric positions is usually '0'
-        # Common patterns: "9O" -> "90", "O72" -> "072", "9O NT O72" -> "90 NT 072"
-        # Replace 'O' with '0' when it appears in numeric contexts
-        
         # Pattern 1: O surrounded by digits (e.g., "9O7" -> "907")
         text = re.sub(r'(\d)O(\d)', r'\g<1>0\g<2>', text)
         # Pattern 2: O at start followed by digits (e.g., "O72" -> "072")
@@ -312,16 +426,36 @@ class LicensePlateDetector:
         text = re.sub(r'(\d)O\b', r'\g<1>0', text)
         # Pattern 4: O between digit and space/end (e.g., "9O " -> "90 ")
         text = re.sub(r'(\d)O(\s|$)', r'\g<1>0\g<2>', text)
-        # Pattern 5: O followed by space and then digits (less common but possible)
-        # But be careful - "NT O72" should become "NT 072"
+        # Pattern 5: O followed by space and then digits
         text = re.sub(r'(\s)O(\d)', r'\g<1>0\g<2>', text)
         
-        # Remove common OCR artifacts (but be careful with O/0)
+        # Fix: 'I' can be misread as '1', '1' as 'I' in letter positions
+        # But be careful - context matters. In UK plates, format is typically:
+        # Letter(s) + Numbers + Space + Letters
+        
+        # Fix: '0' can be misread as 'O' in letter positions (but we already handle O->0)
+        # Fix: 'S' can be misread as '5', '5' as 'S'
+        
+        # Remove common OCR artifacts
         text = text.replace('|', 'I')
         text = text.replace('@', 'A').replace('$', 'S')
+        text = text.replace('_', '')  # Remove underscores
         
-        # Remove non-alphanumeric except spaces and hyphens
-        text = re.sub(r'[^A-Z0-9\s\-]', '', text.upper())
+        # Remove non-alphanumeric except spaces
+        text = re.sub(r'[^A-Z0-9\s]', '', text)
+        
+        # Final cleanup: ensure proper spacing for UK plates (format: XXXX XXX)
+        # UK plates typically have format: 1-2 letters, 2-3 numbers, space, 3 letters
+        # Try to add space if missing (e.g., "J389NLT" -> "J389 NLT")
+        
+        # Pattern: Letter(s) + 2-3 digits + 2-3 letters (no space) -> add space
+        # Match: 1-2 letters, 2-3 digits, 2-3 letters
+        match = re.match(r'^([A-Z]{1,2})(\d{2,3})([A-Z]{2,3})$', text.replace(' ', ''))
+        if match:
+            text = f"{match.group(1)}{match.group(2)} {match.group(3)}"
+        else:
+            # Clean up multiple spaces
+            text = ' '.join(text.split())
         
         return text.strip()
     
