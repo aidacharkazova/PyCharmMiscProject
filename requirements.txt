@@ -5,3 +5,4 @@ easyocr>=1.7.0
 torch>=2.0.0
 torchvision>=0.15.0
 Pillow>=9.5.0
+

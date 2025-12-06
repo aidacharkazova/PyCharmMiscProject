@@ -110,3 +110,4 @@ The script will:
 ## License
 
 This project uses Ultralytics YOLO11, which is licensed under AGPL-3.0.
+
